@@ -1,4 +1,8 @@
-# Job Application Manager
+# Job Application 
+
+[![Java CI with Maven](https://github.com/GinaRM/job-application-manager/actions/workflows/maven.yml/badge.svg)](https://github.com/GinaRM/job-application-manager/actions/workflows/maven.yml)
+
+[![Docker](https://github.com/GinaRM/job-application-manager/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/GinaRM/job-application-manager/actions/workflows/docker-publish.yml)
 
 A small REST API to track my own job applications (company, role, source, status, dates, notes) instead of a spreadsheet. Built as a hands-on backend project to practice Spring Boot, PostgreSQL, and database version control end to end.
 
@@ -14,6 +18,7 @@ A small REST API to track my own job applications (company, role, source, status
 - Testcontainers + RestAssured — integration tests against a real PostgreSQL
 - JaCoCo — coverage reporting
 - Docker (multi-stage build) + Docker Compose — the app and PostgreSQL run as two wired-together services
+- GitHub Actions — CI (tests on every push/PR) and image publishing to GitHub Container Registry (ghcr.io)
 
 ## Getting started
 
@@ -132,7 +137,7 @@ Note there's no `status` in the request — see [Design decisions](#design-decis
 - Tightened Bean Validation on every request DTO, both existing and new.
 - Replaced the ad-hoc `ErrorResponse` with `ProblemDetail` (RFC 9457, the 2023 revision of the original RFC 7807) inside `GlobalExceptionHandler`, so every error path — validation, not-found, unreadable body, unexpected exception — returns the same consistent shape instead of a per-exception one-off.
 - Renamed `JobApplicationNotFoundException` to `ResourceNotFoundException` and made it take a resource name, so `Interview` reuses the same 404 path instead of a second entity-specific exception class.
-- Several design decisions this week — nested routes, `@ManyToOne`-only relation, ownership-checked lookups, cascading delete, and the `PENDING` factory default — see [Design decisions](#design-decisions).
+- Several design decisions this stage — nested routes, `@ManyToOne`-only relation, ownership-checked lookups, cascading delete, and the `PENDING` factory default — see [Design decisions](#design-decisions).
 - Added a second Postman collection dedicated to interviews, covering the nested CRUD plus a deliberate cross-application isolation test.
 
 ### Stage 3 — Testing
@@ -156,6 +161,38 @@ Note there's no `status` in the request — see [Design decisions](#design-decis
 - The app now finds the database by service name (`db`) over Compose's internal network rather than through `localhost`. That also makes the old conflict with a natively installed Postgres disappear by construction: inside that network, the host's Postgres simply doesn't exist.
 - Added a `pg_isready` healthcheck on `db` and `depends_on: condition: service_healthy` on the app, so the app doesn't start until the database is actually accepting connections — not merely until its container exists.
 - Adapted the official Compose example to Spring Boot 4 again: the entrypoint is a plain `java -jar app.jar`, since the `JarLauncher` invocation the example uses no longer applies.
+
+### Stage 6 — CI/CD with GitHub Actions
+
+- Two separate workflows: a CI workflow (`maven.yml`) that runs the test suite on every push and pull request to `main`, and a publish workflow (`docker-publish.yml`) that builds the Docker image and pushes it to GitHub Container Registry, triggered only by version tags.
+- CI runs all 29 tests — unit tests plus the Testcontainers integration tests, which spin up a real Postgres on GitHub's runner. If anything fails the run goes red; verified by breaking a test on purpose and watching the build fail before reverting it.
+- The image is published to `ghcr.io` authenticating with the temporary `GITHUB_TOKEN` Actions issues per run — no credentials stored by hand.
+
+#### What each pipeline runs, and in what order
+
+"The pipeline" here means the GitHub Actions workflows — not the stages inside the `Dockerfile` (that's Stage 4). There are two, and they run independently:
+
+**CI pipeline** — triggered by a push to `main` or a pull request against it:
+
+1. A clean Ubuntu runner starts.
+2. The code is checked out.
+3. Java 21 (Temurin) is installed.
+4. The Maven dependency cache is restored.
+5. `mvn package` compiles the code and runs the 29 tests. If a test fails, the run stops there and goes red.
+
+**Publish pipeline** — triggered only by tags matching `v*.*.*`:
+
+1. A clean Ubuntu runner starts.
+2. The code is checked out.
+3. Docker Buildx is set up.
+4. It logs into `ghcr.io` with the `GITHUB_TOKEN`.
+5. It extracts metadata (tags, labels) to name the image after the version.
+6. It builds the image from the `Dockerfile`.
+7. It pushes the image to `ghcr.io`.
+
+On a pull request this workflow also runs, but it stops after the build: it skips the login and doesn't push anything — useful as a check that the image still builds.
+
+The relationship between the two: the `Dockerfile` is an *input* the publish pipeline consumes to build the image. It's not the pipeline itself.
 
 ## Testing
 
@@ -326,6 +363,28 @@ This section is deliberately not a description of what the code does — it's *w
 
 **Why:** these are two separate paths. Container-to-container traffic goes over the Compose network straight to the internal port, so the app uses `5432` and the port mapping is irrelevant to it. The `5433:5432` mapping exists only for access from outside the network, and `5433` is chosen there to avoid colliding with a natively installed Postgres sitting on `5432`. Put plainly: the app doesn't need the published port — I do.
 
+### Two separate workflows instead of one with dependent jobs
+
+**Decision:** one workflow runs the tests (triggered on push/PR), another publishes the image (triggered on tags). Not a single workflow with two jobs chained together.
+
+**Alternative considered:** a single workflow where the publish job depends on the test job via `needs`.
+
+**Why:** they run at different moments, in response to different events — tests on every commit, the image only when I mark a version. There's no dependency inside the same run that would justify chaining them with `needs`. Keeping them separate gives each workflow one responsibility and one clear trigger.
+
+### Publish on version tags, not on every push
+
+**Decision:** the image is published only when I push a `vX.Y.Z` tag, not on every push to `main`.
+
+**Why:** I work directly on `main` (it's a personal project), so publishing on every commit would fill the registry with intermediate images that don't represent a "ready" state. A tag is an explicit marker for "this is a publishable version." In a team workflow with branches and PRs this would be solved differently — publishing on merge to `main`, for example. Working directly on `main` is a deliberate simplification, not unfamiliarity with the branch-based flow.
+
+### `GITHUB_TOKEN` instead of stored credentials
+
+**Decision:** authentication with `ghcr.io` uses the temporary `GITHUB_TOKEN` that Actions provides for each run, with `packages: write` permission. No username or password is stored as a secret.
+
+**Alternative considered:** publishing to Docker Hub, which is what another starter template did.
+
+**Why:** the code already lives on GitHub, so publishing to GitHub's own registry needs no external credentials. The token is ephemeral — it only exists for the duration of the run — and its permissions are scoped to this repository. Fewer pieces to maintain, and a smaller exposure than a long-lived secret. Docker Hub would have required creating credentials and storing them as repository secrets: more setup for the same result.
+
 ## Scalability considerations
 
 None of this is wired up yet, on purpose — it's sized for one user (me) hitting it from Postman, not production traffic. Here's specifically what's missing and why it matters:
@@ -347,3 +406,7 @@ None of this is wired up yet, on purpose — it's sized for one user (me) hittin
 **Docker secrets for the database password.** The password is passed as an environment variable from `.env`. Docker secrets — a file mounted into the container and readable only there — is the stronger option for production, since the environment of a running container can be inspected. For a project that only runs locally, environment variables are an acceptable trade.
 
 **Compose Watch / a dedicated debug stage.** The official Compose example adds Compose Watch (rebuild-on-edit) and a remote-debug stage to attach IntelliJ to. Neither was adopted: the real development loop here is running the app from the IDE with only Postgres containerised, where hot reload and debugging come for free. Watch solves developing *inside* the container — a workflow this project doesn't use.
+
+**Artifact attestation / image signing (cosign).** The official GitHub template for the Docker workflow included a step to sign the image, proving it was built by this pipeline. I removed it to keep the first pipeline simple. It's a supply-chain security improvement worth adding before anything goes to production.
+
+**Branch + PR workflow.** Move to `feature/` and `fix/` branches with pull requests, so CI runs on each PR before it's merged, instead of committing straight to `main`.
