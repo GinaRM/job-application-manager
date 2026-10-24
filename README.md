@@ -4,6 +4,10 @@
 
 [![Docker](https://github.com/GinaRM/job-application-manager/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/GinaRM/job-application-manager/actions/workflows/docker-publish.yml)
 
+**Live API:** https://job-application-manager-production.up.railway.app/api/v1/job-applications
+
+> This is a public demo with sample data and no authentication yet, so please don't put real information in it. The root URL (`/`) returns 404 for now; every endpoint lives under `/api/v1`.
+
 A small REST API to track my own job applications (company, role, source, status, dates, notes) instead of a spreadsheet. Built as a hands-on backend project to practice Spring Boot, PostgreSQL, and database version control end to end.
 
 ## Tech stack
@@ -13,12 +17,14 @@ A small REST API to track my own job applications (company, role, source, status
 - PostgreSQL 17 (via Docker)
 - Flyway (database migrations)
 - MapStruct + Lombok
+- springdoc-openapi — OpenAPI 3 spec and Swagger UI generated from the controllers
 - Maven
 - JUnit 5, Mockito, AssertJ — unit tests
 - Testcontainers + RestAssured — integration tests against a real PostgreSQL
 - JaCoCo — coverage reporting
 - Docker (multi-stage build) + Docker Compose — the app and PostgreSQL run as two wired-together services
 - GitHub Actions — CI (tests on every push/PR) and image publishing to GitHub Container Registry (ghcr.io)
+- Railway — production deployment (the app container plus a managed PostgreSQL)
 
 ## Getting started
 
@@ -91,6 +97,20 @@ Here the app runs on the host, so it reaches the database at `localhost:5433` �
 | DELETE | `/api/v1/job-applications/{applicationId}/interviews/{id}`     | Delete an interview                 | 204     | 404       |
 
 `POST` returns 400 on validation failure like every other write endpoint, plus its own 404 if the parent `{applicationId}` doesn't exist. On every other route, `{id}` is resolved together with `{applicationId}` (`findByIdAndApplicationId` / `deleteByIdAndApplicationId`), so an interview that exists but belongs to a different application also 404s — see [Design decisions](#design-decisions).
+
+### API documentation (Swagger / OpenAPI)
+
+The API documents itself with [springdoc-openapi](https://springdoc.org/). It scans the controllers at startup and generates an OpenAPI 3 spec, so the docs come from the code rather than a hand-maintained file, and they can't drift from the real endpoints.
+
+| What | Local URL |
+|------|-----------|
+| Swagger UI (interactive: browse and try every endpoint from the browser) | http://localhost:8080/swagger-ui.html |
+| OpenAPI spec (JSON) | http://localhost:8080/v3/api-docs |
+| OpenAPI spec (YAML) | http://localhost:8080/v3/api-docs.yaml |
+
+On the live deployment the same paths work under the Railway URL, e.g. https://job-application-manager-production.up.railway.app/swagger-ui.html, once a release that includes springdoc has been deployed.
+
+The JSON spec can also be imported straight into Postman (**Import → Link**) as an alternative to the hand-written collections in [`/postman`](./postman).
 
 ### Example: create a job application
 
@@ -193,6 +213,13 @@ Note there's no `status` in the request — see [Design decisions](#design-decis
 On a pull request this workflow also runs, but it stops after the build: it skips the login and doesn't push anything — useful as a check that the image still builds.
 
 The relationship between the two: the `Dockerfile` is an *input* the publish pipeline consumes to build the image. It's not the pipeline itself.
+
+### Stage 7 — Deploying to production
+
+- Deployed to Railway from the image the Stage 6 pipeline already publishes to `ghcr.io`. Railway doesn't rebuild the project from the repo.
+- The database is Railway's managed PostgreSQL. The app connects to it through environment variables that reference that service, so the credentials are never copied by hand.
+- Railway gives the app a public URL with automatic HTTPS. Flyway runs the migrations on startup, same as it does locally.
+- Verified end to end: a `POST` against the live URL creates a record, and it's persisted in the production database.
 
 ## Testing
 
@@ -385,6 +412,26 @@ This section is deliberately not a description of what the code does — it's *w
 
 **Why:** the code already lives on GitHub, so publishing to GitHub's own registry needs no external credentials. The token is ephemeral — it only exists for the duration of the run — and its permissions are scoped to this repository. Fewer pieces to maintain, and a smaller exposure than a long-lived secret. Docker Hub would have required creating credentials and storing them as repository secrets: more setup for the same result.
 
+### Deploy the pre-built image, not a platform rebuild
+
+**Decision:** Railway deploys the image from `ghcr.io` directly, instead of building from the repository with its own builder.
+
+**Alternative considered:** connecting Railway to the GitHub repo and letting it build the `Dockerfile` itself on every deploy.
+
+**Why:** the image has already been built, tested, and published by the CI pipeline. Deploying that exact image is how it's normally done in production: build once, then ship the same artifact everywhere, instead of rebuilding it per platform and hoping each build comes out the same. There's also a practical reason: Railway's builder rejected the BuildKit `--mount` cache flags in the `Dockerfile`. Deploying the finished image avoids that problem entirely, without changing the `Dockerfile` to suit one platform.
+
+### Config from the environment pays off again
+
+**Decision:** going from local to production took zero code changes. The only thing that changed was pointing the environment variables at Railway's PostgreSQL.
+
+**Why:** the database credentials and host were never hardcoded (a Stage 1 decision). The same image runs locally (host `db` in Compose, `localhost` from the IDE) and on Railway (the managed Postgres host), with only the environment changing. That's the return on keeping configuration out of the code: a new environment needs new values, not a new build.
+
+### Public without auth — a conscious scope choice
+
+**Decision:** the live API is public, with no authentication, and holds sample data only.
+
+**Why:** for a portfolio demo, the value is that anyone can query it with no setup. It holds nothing real or sensitive. Authentication (Spring Security with an API key or JWT) is the planned next step, scheduled for Stage 8. It's a known gap with a plan, not one that was forgotten.
+
 ## Scalability considerations
 
 None of this is wired up yet, on purpose — it's sized for one user (me) hitting it from Postman, not production traffic. Here's specifically what's missing and why it matters:
@@ -392,18 +439,20 @@ None of this is wired up yet, on purpose — it's sized for one user (me) hittin
 - **No pagination.** `GET /api/v1/job-applications` loads and returns every row on every call. Fine at a handful of records; both response size and query cost grow linearly with the table, with no way for a caller to ask for "just page 3." Needs to become a `Pageable`-based query (page/size/sort as query params) before it could handle a real dataset.
 - **No caching.** Every `GET` hits PostgreSQL directly, every time, even for data that hasn't changed between requests. For one user that's irrelevant; under real traffic the database becomes the bottleneck first, doing repeat work for identical reads that a read-through cache (in-process, or Redis if this ever runs as more than one instance) would absorb.
 - **Only one index exists** (`idx_job_application_status`), and it's worth being precise about what that buys and what it doesn't. An index lets Postgres jump to matching rows instead of scanning the whole table. `idx_job_application_status` speeds up any query filtered by status (`WHERE status = 'INTERVIEWING'`), which is a reasonable bet since "show me my active applications" is a near-certain future query. It does nothing for other access patterns — sorting by `appliedOn`, or searching by `companyName`, still forces a full scan today, because no index covers them. That's not an oversight so much as a sequencing choice: every index speeds up reads on its column but slows down every insert/update (the index has to be maintained) and costs disk space, so adding indexes ahead of an actual query that needs them is guessing. Further indexes belong in the migration that ships the endpoint that actually queries by them.
-- **No rate limiting.** Nothing stops a single caller — a buggy script, a retry loop, a scraper — from sending requests as fast as the network allows. Irrelevant while this only runs locally; the moment it's reachable from anywhere, one client can degrade or exhaust the service for everyone (or run up database load). This is a service-availability/fairness concern, not an auth concern, and is normally handled at the edge (gateway/reverse proxy) or in-app (e.g. Bucket4j, keyed by API key or IP).
+- **No rate limiting.** Nothing stops a single caller — a buggy script, a retry loop, a scraper — from sending requests as fast as the network allows. Now that the API is publicly reachable on Railway (see Stage 7), this is a live concern rather than a theoretical one: one client can degrade or exhaust the service for everyone (or run up database load). This is a service-availability/fairness concern, not an auth concern, and is normally handled at the edge (gateway/reverse proxy) or in-app (e.g. Bucket4j, keyed by API key or IP).
 - **No observability.** No structured logging, no metrics, no request tracing, no correlation ID tying a request to what happened downstream. Right now, if something breaks in production, the only signal is an external symptom (a failed request) with no way to find out why from the server side — no log line to grep, no metric to alert on, no trace to follow. Closing this gap — structured JSON logs, Spring Boot Actuator (health/metrics), and a per-request correlation ID — is planned for a later stage of the project, once the core API and its tests are solid.
 
 ## Roadmap / Planned improvements
+
+**Redirect the root URL to the API docs.** Swagger UI is in place (see [API documentation](#api-documentation-swagger--openapi)), but `/` still returns 404. A redirect from `/` to `/swagger-ui.html` would give the root URL somewhere useful to go. Enriching the generated docs with `@Operation` / `@Tag` descriptions and example payloads is the natural follow-up.
 
 **State–date invariant for interviews.** A terminal result implies the interview has already taken place, so its `scheduledAt` can't be in the future: an interview marked `PASSED`, `FAILED`, or `CANCELLED` must carry a past-or-present date, and only a `PENDING` interview may be scheduled ahead. Stated the other way round — "reject a future date when the result is `FAILED` or `PASSED`" — it's the same rule but easy to get backwards; the invariant is *terminal result ⟹ date not in the future*. This is a domain rule that isn't enforced today: the update endpoint will currently accept `"result": "PASSED"` alongside a `scheduledAt` next month. It belongs as a cross-field validation on `InterviewUpdateRequest`.
 
 **Coverage for the `InterviewController` layer.** The `Interview` HTTP flow — routing, status codes, the nested-route 404s — is currently only exercised incidentally. It needs its own integration test alongside `JobApplicationIntegrationTest`.
 
-**Spring profiles for local vs. prod.** There's a single configuration today. A `local` and a `prod` profile would let per-environment concerns diverge — SQL logging and log levels being the obvious ones — activated with `-Dspring.profiles.active=...` in the container entrypoint. Not done now because with only one real environment the benefit is theoretical; it earns its place once there's an actual deployment to differ from.
+**Spring profiles for local vs. prod.** There's a single configuration today. A `local` and a `prod` profile would let per-environment concerns diverge — SQL logging and log levels being the obvious ones — activated with `-Dspring.profiles.active=...` in the container entrypoint. With the Railway deployment there's now a real second environment to differ from, so this has moved from theoretical to worth doing. Today production gets its differences purely through environment variables.
 
-**Docker secrets for the database password.** The password is passed as an environment variable from `.env`. Docker secrets — a file mounted into the container and readable only there — is the stronger option for production, since the environment of a running container can be inspected. For a project that only runs locally, environment variables are an acceptable trade.
+**Docker secrets for the database password.** The password is passed as an environment variable from `.env`. Docker secrets — a file mounted into the container and readable only there — is the stronger option for production, since the environment of a running container can be inspected. Locally, environment variables are an acceptable trade. In production on Railway the credentials are also environment variables, but they're references to the managed Postgres service rather than values typed in by hand, and they're kept in the platform's variable store, not in the repo. For a demo with no real data that's acceptable; a deployment holding real data would want a proper secrets mechanism.
 
 **Compose Watch / a dedicated debug stage.** The official Compose example adds Compose Watch (rebuild-on-edit) and a remote-debug stage to attach IntelliJ to. Neither was adopted: the real development loop here is running the app from the IDE with only Postgres containerised, where hot reload and debugging come for free. Watch solves developing *inside* the container — a workflow this project doesn't use.
 
