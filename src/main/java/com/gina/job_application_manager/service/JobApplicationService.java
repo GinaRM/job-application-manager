@@ -7,13 +7,14 @@ import com.gina.job_application_manager.entity.JobApplication;
 import com.gina.job_application_manager.exception.ResourceNotFoundException;
 import com.gina.job_application_manager.mapper.JobApplicationMapper;
 import com.gina.job_application_manager.repository.JobApplicationRepository;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 
 
-
+@Slf4j
 @Service
 public class JobApplicationService {
     private final JobApplicationRepository jobApplicationRepository;
@@ -35,6 +36,7 @@ public class JobApplicationService {
         );
 
         JobApplication createdJobApplication = jobApplicationRepository.save(jobApplication);
+        log.info("Job application has been created: {}", createdJobApplication.getId());
 
         return jobApplicationMapper.toResponse(createdJobApplication);
     }
@@ -58,6 +60,8 @@ public class JobApplicationService {
         JobApplication jobApplication = jobApplicationRepository.findById(id)
                 .orElseThrow(() -> new ResourceNotFoundException("Job Application", id));
         jobApplicationMapper.updateEntityFromRequest(request, jobApplication);
+        log.info("Job Application has been updated: {}", jobApplication.getId());
+
         return jobApplicationMapper.toResponse(jobApplication);
     }
 
@@ -67,5 +71,6 @@ public class JobApplicationService {
             throw new ResourceNotFoundException("Job Application", id);
         }
         jobApplicationRepository.deleteById(id);
+        log.info("Job Application has been deleted: {}", id);
     }
 }
